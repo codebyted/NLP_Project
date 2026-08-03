@@ -1,0 +1,12 @@
+pandas
+matplotlib
+spacy
+nltk
+vaderSentiment
+transformers
+torch
+streamlit
+python-dotenv
+
+# After installing, download the spaCy English model:
+#   python -m spacy download en_core_web_sm
