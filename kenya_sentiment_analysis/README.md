@@ -19,6 +19,8 @@ kenya_sentiment_analysis/
 │                           # sentiment classification, chart generation,
 │                           # and the command-line entry point
 ├── app.py                 # Streamlit UI — imports directly from main.py
+├── tests/                 # pytest tests (run offline with VADER)
+├── .env.example           # optional settings (HF_TOKEN, SENTIMENT_BACKEND)
 └── requirements.txt
 ```
 
@@ -53,12 +55,13 @@ local to your machine only.
 
 ### Runs from any folder, with any CSV
 
-`main.py` resolves paths relative to its own location, not whatever folder
-you happen to be standing in when you run it — so `python main.py` (or
-`py main.py`) works the same whether you run it from inside the project
-folder, from your Desktop, or anywhere else. If it can't find the default
-CSV, it automatically opens a file picker so you can browse to any tweet
-CSV on your machine instead of erroring out.
+`main.py` resolves its default paths relative to its own location, not
+whatever folder you happen to be standing in when you run it — so
+`python main.py` (or `py main.py`) reads `data/` and writes `outputs/` next
+to `main.py` whether you run it from inside the project folder, from your
+Desktop, or anywhere else. If it can't find the CSV, it automatically opens
+a file picker so you can browse to any tweet CSV on your machine instead of
+erroring out.
 
 ## Run — command line
 
@@ -82,8 +85,7 @@ This opens a browser tab (usually http://localhost:8501) with two modes:
   sidebar slider lets you cap how many rows are processed, trading
   completeness for speed on large files.
 - **Analyze a single tweet** — paste any text, get an instant
-  positive/neutral/negative verdict plus the cleaned tokens used to
-  classify it.
+  positive/neutral/negative verdict plus the exact text the model read.
 
 The sentiment model loads once and is cached for the rest of the
 session (`st.cache_resource`), so repeated runs are fast. It's 100%
@@ -102,20 +104,43 @@ the first time it runs (to download the model weights).
 
 If the model can't be reached, `SentimentAnalyzer` automatically falls
 back to **VADER**, a lexicon-based sentiment tool that ships fully
-offline. The results in `outputs/` right now were generated with the
-VADER fallback, because the sandbox this was built in has no route to
-huggingface.co. On your own machine (or Colab) with normal internet
-access, running `main.py` again will use the Transformer model instead
-— re-run it there for the final numbers you'd want to report, since
-the Transformer model is meaningfully better at picking up sarcasm,
-negation, and code-switched Sheng/Swahili-English phrasing than VADER.
+offline. To use VADER on purpose (fast, no download), set
+`SENTIMENT_BACKEND=vader` in `.env` or your environment.
 
-## Current results (VADER fallback, for reference)
+The `sentiment_score` column means different things per backend: for the
+Transformer it is the model's confidence in the label (0 to 1); for VADER
+it is the compound polarity (-1 to +1).
 
-Overall split: 40.1% positive, 37.5% neutral, 22.4% negative.
+### What the model reads
 
-These are directional, not final — re-run with the Transformer model
-before drawing conclusions for a report or publication.
+The classifier sees the tweet almost as written (`model_text`): only
+@mentions become `@user` and links become `http`, the same preprocessing
+the Cardiff NLP model was trained with. Negations ("not", "never"),
+punctuation, capitals and emojis all stay, because they carry sentiment.
+
+Stopword removal is still used, but only for the `keywords` column (word
+analysis). Earlier versions classified the stopword-free text, which
+deletes "not" and "never": "Raila Odinga will never rule this great
+nation" became "raila odinga rule great nation" and was labelled
+positive. Fixing this changed 21% of all labels, and 34% of the tweets
+that contain a negation.
+
+Columns added to `outputs/sentiment_results.csv`: `model_text` (what was
+classified), `cleaned_text` (links, mentions and symbols removed),
+`keywords` (stopwords removed), `sentiment` and `sentiment_score`.
+
+## Current results (Transformer model)
+
+11,722 tweets, classified with `cardiffnlp/twitter-roberta-base-sentiment-latest`:
+
+| Sentiment | Share |
+| --- | --- |
+| Neutral | 63.7% |
+| Negative | 20.6% |
+| Positive | 15.7% |
+
+The outputs committed before this fix were 73.2% neutral, 18.1% negative
+and 8.8% positive.
 
 ## Known data quirks worth being aware of
 
@@ -127,3 +152,13 @@ before drawing conclusions for a report or publication.
   Kenyan political mood.
 - `is_retweet` is `False` for every row in this file — despite the
   column existing, no retweets are present to de-duplicate.
+
+## Tests
+
+The tests run offline with the VADER and NLTK fallbacks, so they don't need
+torch, transformers or spaCy:
+
+```bash
+pip install pandas matplotlib nltk vaderSentiment python-dotenv streamlit pytest
+pytest
+```

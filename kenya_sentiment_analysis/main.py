@@ -94,6 +94,21 @@ def load_tweets(csv_path: str) -> pd.DataFrame:
     return df
 
 
+def normalize_for_model(text: str) -> str:
+    """Light normalisation for the sentiment model.
+
+    Keeps everything that carries sentiment: negations such as "not" and
+    "never", punctuation, emojis and capitals. Only @mentions and links are
+    replaced, the same way the Cardiff NLP model's own preprocessing does
+    ("@user" and "http"). VADER also reads negations, punctuation and emojis.
+    """
+    if not isinstance(text, str):
+        return ""
+    text = URL_RE.sub("http", text)
+    text = MENTION_RE.sub("@user", text)
+    return MULTISPACE_RE.sub(" ", text).strip()
+
+
 def clean_text(text: str) -> str:
     """Strip URLs, @mentions, hashtag symbols, and non-alphabetic noise."""
     if not isinstance(text, str):
@@ -106,48 +121,67 @@ def clean_text(text: str) -> str:
     return text
 
 
+def _nltk_stopwords() -> set:
+    """English stopwords from NLTK (downloaded on first use)."""
+    import nltk
+    from nltk.corpus import stopwords
+
+    try:
+        return set(stopwords.words("english"))
+    except LookupError:
+        nltk.download("stopwords", quiet=True)
+        return set(stopwords.words("english"))
+
+
+def _simple_tokens(text: str, stop_words: set) -> list:
+    return [w for w in text.lower().split() if w not in stop_words and len(w) > 1]
+
+
 def tokenize_and_remove_stopwords(text: str) -> list:
     """Tokenize cleaned text and remove stopwords using spaCy. Use tokenize_batch()
     instead when processing many rows — this single-text version is only efficient
-    for one-off (e.g. single tweet) use."""
+    for one-off (e.g. single tweet) use.
+
+    The tokens are keywords for word-level analysis. Do not classify them:
+    stopword lists include "not", "no" and "never", so the sentiment of
+    "not good" would flip. Classify normalize_for_model(text) instead."""
     try:
         nlp = _get_nlp()
-        doc = nlp(text.lower())
-        return [tok.text for tok in doc if not tok.is_stop and not tok.is_space and len(tok.text) > 1]
-    except OSError:
-        # Fallback: NLTK stopwords if the spaCy model isn't available
-        import nltk
-        from nltk.corpus import stopwords
-
-        try:
-            stop_words = set(stopwords.words("english"))
-        except LookupError:
-            nltk.download("stopwords", quiet=True)
-            stop_words = set(stopwords.words("english"))
-        return [w for w in text.lower().split() if w not in stop_words and len(w) > 1]
+    except (OSError, ImportError):
+        # Fallback: NLTK stopwords if spaCy or its English model isn't installed
+        return _simple_tokens(text, _nltk_stopwords())
+    doc = nlp(text.lower())
+    return [tok.text for tok in doc if not tok.is_stop and not tok.is_space and len(tok.text) > 1]
 
 
 def tokenize_batch(texts: list, batch_size: int = 200) -> list:
     """Tokenize many texts at once using spaCy's nlp.pipe — dramatically faster
     than calling tokenize_and_remove_stopwords() in a per-row loop, since it
     avoids re-paying spaCy's per-call overhead for every single row."""
+    lowered = [t.lower() if isinstance(t, str) else "" for t in texts]
     try:
         nlp = _get_nlp()
-        lowered = [t.lower() if isinstance(t, str) else "" for t in texts]
-        results = []
-        for doc in nlp.pipe(lowered, batch_size=batch_size):
-            results.append([tok.text for tok in doc if not tok.is_stop and not tok.is_space and len(tok.text) > 1])
-        return results
-    except OSError:
-        return [tokenize_and_remove_stopwords(t) for t in texts]
+    except (OSError, ImportError):
+        stop_words = _nltk_stopwords()
+        return [_simple_tokens(t, stop_words) for t in lowered]
+    return [
+        [tok.text for tok in doc if not tok.is_stop and not tok.is_space and len(tok.text) > 1]
+        for doc in nlp.pipe(lowered, batch_size=batch_size)
+    ]
 
 
 def preprocess_dataframe(df: pd.DataFrame, text_col: str = "text") -> pd.DataFrame:
-    """Add cleaned_text and tokens columns to the dataframe (batched for speed)."""
+    """Add the text columns the pipeline needs (batched for speed):
+
+    - model_text:   what the sentiment model classifies (see normalize_for_model)
+    - cleaned_text: URLs, mentions and symbols removed, for reading
+    - tokens / keywords: stopword-free words, for word-level analysis only
+    """
     df = df.copy()
+    df["model_text"] = df[text_col].apply(normalize_for_model)
     df["cleaned_text"] = df[text_col].apply(clean_text)
     df["tokens"] = tokenize_batch(df["cleaned_text"].tolist())
-    df["cleaned_text_for_model"] = df["tokens"].apply(lambda toks: " ".join(toks))
+    df["keywords"] = df["tokens"].apply(lambda toks: " ".join(toks))
     return df
 
 
@@ -169,7 +203,18 @@ _LABEL_MAP = {
 
 
 class SentimentAnalyzer:
+    """Classifies texts as positive / neutral / negative.
+
+    The "score" of each result depends on the backend: for the Transformer it
+    is the model's confidence in the label (0 to 1); for VADER it is the
+    compound polarity (-1 to +1).
+    """
+
     def __init__(self, prefer_transformer: bool = True, batch_size: int = 32):
+        # SENTIMENT_BACKEND=vader skips the Transformer (no model download;
+        # fast, offline runs and tests)
+        if os.getenv("SENTIMENT_BACKEND", "").strip().lower() == "vader":
+            prefer_transformer = False
         self.batch_size = batch_size
         self.backend = None
         self._pipe = None
@@ -307,6 +352,9 @@ def generate_all_charts(df: pd.DataFrame, output_dir: str):
 # PATH HANDLING — lets this script run from any folder, with any CSV
 # ============================================================================
 
+DEFAULT_INPUT = os.path.join(SCRIPT_DIR, "data", "kenya_political_tweets.csv")
+DEFAULT_OUTPUT = os.path.join(SCRIPT_DIR, "outputs")
+
 def _prompt_for_csv_path() -> str:
     """Fallback used when the CSV can't be found automatically: open a file
     picker so the user can browse to any CSV, anywhere on their machine. Falls
@@ -355,14 +403,6 @@ def resolve_input_path(input_path: str) -> str:
     return chosen
 
 
-def resolve_output_dir(output_dir: str) -> str:
-    """Make relative output paths resolve next to this script rather than
-    depending on the current working directory."""
-    if os.path.isabs(output_dir):
-        return output_dir
-    return output_dir  # relative to CWD is fine for output — it gets created either way
-
-
 # ============================================================================
 # PIPELINE — command-line entry point that ties everything together
 # ============================================================================
@@ -384,7 +424,7 @@ def run_pipeline(input_csv: str, output_dir: str):
           + ("  (Transformer model unreachable in this environment — "
              "using offline VADER as a stand-in. See README for details.)"
              if analyzer.backend == "vader" else ""))
-    results = analyzer.classify(df["cleaned_text_for_model"].tolist())
+    results = analyzer.classify(df["model_text"].tolist())
     df["sentiment"] = [r["label"] for r in results]
     df["sentiment_score"] = [r["score"] for r in results]
 
@@ -406,7 +446,9 @@ def run_pipeline(input_csv: str, output_dir: str):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", default="data/kenya_political_tweets.csv")
-    parser.add_argument("--output", default="outputs")
+    # Defaults live next to this script, so `python main.py` behaves the same
+    # from any folder. Explicit relative paths are relative to the current folder.
+    parser.add_argument("--input", default=DEFAULT_INPUT)
+    parser.add_argument("--output", default=DEFAULT_OUTPUT)
     args = parser.parse_args()
     run_pipeline(args.input, args.output)

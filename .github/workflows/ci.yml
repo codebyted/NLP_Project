@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kenya_sentiment_analysis
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      # The tests use the offline fallbacks (VADER and NLTK stopwords), so CI
+      # skips the large torch / transformers / spaCy downloads.
+      - run: pip install pandas matplotlib nltk vaderSentiment python-dotenv streamlit pytest ruff
+      - run: ruff check --select E9,F63,F7,F82 .
+      - run: pytest -q

@@ -16,7 +16,7 @@ import time
 import pandas as pd
 import streamlit as st
 
-from main import clean_text, tokenize_and_remove_stopwords, tokenize_batch
+from main import clean_text, normalize_for_model, tokenize_and_remove_stopwords, tokenize_batch
 from main import SentimentAnalyzer
 from main import COLORS
 
@@ -57,15 +57,6 @@ st.markdown(
         margin: 0;
         opacity: 0.92;
         font-size: 1.02rem;
-    }
-
-    .card {
-        background: var(--background-color, #ffffff);
-        border: 1px solid rgba(120,120,120,0.15);
-        border-radius: 14px;
-        padding: 1.1rem 1.3rem;
-        box-shadow: 0 2px 10px rgba(0,0,0,0.04);
-        margin-bottom: 1rem;
     }
 
     div[data-testid="stMetric"] {
@@ -126,10 +117,16 @@ def read_csv_cached(file_bytes: bytes) -> pd.DataFrame:
 def clean_and_tokenize_cached(texts: tuple, file_hash: str) -> pd.DataFrame:
     """Cached so re-running with the same file + column doesn't redo this work.
     file_hash is just a cache key, not otherwise used."""
+    model_text = [normalize_for_model(t) for t in texts]
     cleaned = [clean_text(t) for t in texts]
     tokens = tokenize_batch(cleaned)
-    cleaned_for_model = [" ".join(t) for t in tokens]
-    return pd.DataFrame({"cleaned_text": cleaned, "tokens": tokens, "cleaned_text_for_model": cleaned_for_model})
+    keywords = [" ".join(t) for t in tokens]
+    return pd.DataFrame({
+        "model_text": model_text,
+        "cleaned_text": cleaned,
+        "tokens": tokens,
+        "keywords": keywords,
+    })
 
 
 def parse_hashtags_col(df: pd.DataFrame) -> pd.DataFrame:
@@ -165,6 +162,13 @@ def classify_with_progress(texts: list, analyzer, chunk_size: int = 200) -> list
 
 def sentiment_badge(label: str) -> str:
     return f'<span class="badge badge-{label}">{label.upper()}</span>'
+
+
+def describe_score(score: float, backend: str) -> str:
+    """The score means different things per backend (see SentimentAnalyzer)."""
+    if backend == "transformer":
+        return f"confidence: `{score:.0%}`"
+    return f"VADER compound score: `{score:+.3f}`"
 
 
 # --------------------------------------------------------------------------
@@ -210,10 +214,9 @@ tab_csv, tab_single = st.tabs(["📊  Analyze a CSV", "💬  Analyze a single tw
 
 # ---------------------------------------------------------------- CSV TAB ---
 with tab_csv:
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown("#### 1. Upload your data")
-    uploaded = st.file_uploader("Upload CSV", type=["csv"], label_visibility="collapsed")
-    st.markdown('</div>', unsafe_allow_html=True)
+    with st.container(border=True):
+        st.markdown("#### 1. Upload your data")
+        uploaded = st.file_uploader("Upload CSV", type=["csv"], label_visibility="collapsed")
 
     if uploaded is not None:
         file_bytes = uploaded.getvalue()
@@ -221,24 +224,23 @@ with tab_csv:
         raw_df = read_csv_cached(file_bytes)
         total_rows = len(raw_df)
 
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        st.markdown("#### 2. Configure")
-        c1, c2 = st.columns([2, 1])
-        with c1:
-            default_col = "text" if "text" in raw_df.columns else raw_df.columns[0]
-            text_col = st.selectbox(
-                "Which column holds the tweet text?",
-                options=list(raw_df.columns),
-                index=list(raw_df.columns).index(default_col),
-            )
-        with c2:
-            st.metric("Rows in file", f"{total_rows:,}")
-            if total_rows > max_rows:
-                st.caption(f"⚡ Will process first {max_rows:,} rows (see sidebar) for speed.")
+        with st.container(border=True):
+            st.markdown("#### 2. Configure")
+            c1, c2 = st.columns([2, 1])
+            with c1:
+                default_col = "text" if "text" in raw_df.columns else raw_df.columns[0]
+                text_col = st.selectbox(
+                    "Which column holds the tweet text?",
+                    options=list(raw_df.columns),
+                    index=list(raw_df.columns).index(default_col),
+                )
+            with c2:
+                st.metric("Rows in file", f"{total_rows:,}")
+                if total_rows > max_rows:
+                    st.caption(f"⚡ Will process first {max_rows:,} rows (see sidebar) for speed.")
 
-        with st.expander("Preview raw data"):
-            st.dataframe(raw_df.head(5), use_container_width=True)
-        st.markdown('</div>', unsafe_allow_html=True)
+            with st.expander("Preview raw data"):
+                st.dataframe(raw_df.head(5), width="stretch")
 
         date_col = "date" if "date" in raw_df.columns else None
 
@@ -258,7 +260,7 @@ with tab_csv:
 
             analyzer = get_analyzer()
             results = classify_with_progress(
-                work_df["cleaned_text_for_model"].tolist(), analyzer, chunk_size=chunk_size
+                work_df["model_text"].tolist(), analyzer, chunk_size=chunk_size
             )
             work_df["sentiment"] = [r["label"] for r in results]
             work_df["sentiment_score"] = [r["score"] for r in results]
@@ -277,8 +279,7 @@ with tab_csv:
             m4.metric("⏱️ Speed", f"{len(work_df)/max(elapsed,0.01):.0f} tw/s")
 
             chart_col1, chart_col2 = st.columns(2)
-            with chart_col1:
-                st.markdown('<div class="card">', unsafe_allow_html=True)
+            with chart_col1, st.container(border=True):
                 st.markdown("**Sentiment distribution**")
                 import matplotlib.pyplot as plt
                 fig, ax = plt.subplots(figsize=(5, 3.4))
@@ -288,11 +289,10 @@ with tab_csv:
                 ax.set_ylabel("Tweets")
                 ax.spines[["top", "right"]].set_visible(False)
                 fig.tight_layout()
-                st.pyplot(fig, use_container_width=True)
-                st.markdown('</div>', unsafe_allow_html=True)
+                st.pyplot(fig, width="stretch")
+                plt.close(fig)
 
-            with chart_col2:
-                st.markdown('<div class="card">', unsafe_allow_html=True)
+            with chart_col2, st.container(border=True):
                 if date_col and work_df["date"].notna().any():
                     st.markdown("**Sentiment share over time**")
                     d = work_df.dropna(subset=["date"]).copy()
@@ -312,43 +312,40 @@ with tab_csv:
                         st.bar_chart(pivot, color=["#2E9E5B", "#8C8C8C", "#C0392B"])
                     else:
                         st.caption("No hashtag data in this file.")
-                st.markdown('</div>', unsafe_allow_html=True)
 
             if date_col and work_df["hashtags_list"].apply(len).sum() > 0:
-                st.markdown('<div class="card">', unsafe_allow_html=True)
-                st.markdown("**Top hashtags by sentiment**")
-                exploded = work_df.explode("hashtags_list").dropna(subset=["hashtags_list"])
-                top_tags = exploded["hashtags_list"].value_counts().head(15).index.tolist()
-                subset = exploded[exploded["hashtags_list"].isin(top_tags)]
-                pivot = subset.groupby(["hashtags_list", "sentiment"]).size().unstack(fill_value=0)
-                pivot = pivot.reindex(columns=["positive", "neutral", "negative"], fill_value=0).loc[top_tags]
-                st.bar_chart(pivot, color=["#2E9E5B", "#8C8C8C", "#C0392B"])
-                st.markdown('</div>', unsafe_allow_html=True)
+                with st.container(border=True):
+                    st.markdown("**Top hashtags by sentiment**")
+                    exploded = work_df.explode("hashtags_list").dropna(subset=["hashtags_list"])
+                    top_tags = exploded["hashtags_list"].value_counts().head(15).index.tolist()
+                    subset = exploded[exploded["hashtags_list"].isin(top_tags)]
+                    pivot = subset.groupby(["hashtags_list", "sentiment"]).size().unstack(fill_value=0)
+                    pivot = pivot.reindex(columns=["positive", "neutral", "negative"], fill_value=0).loc[top_tags]
+                    st.bar_chart(pivot, color=["#2E9E5B", "#8C8C8C", "#C0392B"])
 
-            st.markdown('<div class="card">', unsafe_allow_html=True)
-            st.markdown("**Labeled results**")
-            display_cols = [text_col, "sentiment", "sentiment_score"]
-            st.dataframe(work_df[display_cols].head(50), use_container_width=True)
+            with st.container(border=True):
+                st.markdown("**Labeled results**")
+                display_cols = [text_col, "sentiment", "sentiment_score"]
+                st.dataframe(work_df[display_cols].head(50), width="stretch")
 
-            csv_bytes = work_df.drop(columns=["tokens"]).to_csv(index=False).encode("utf-8")
-            st.download_button(
-                "⬇️ Download full labeled CSV",
-                data=csv_bytes,
-                file_name="sentiment_results.csv",
-                mime="text/csv",
-            )
-            st.markdown('</div>', unsafe_allow_html=True)
+                csv_bytes = work_df.drop(columns=["tokens"]).to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "⬇️ Download full labeled CSV",
+                    data=csv_bytes,
+                    file_name="sentiment_results.csv",
+                    mime="text/csv",
+                    on_click="ignore",  # keep the results on screen after downloading
+                )
 
 # ------------------------------------------------------------- SINGLE TAB ---
 with tab_single:
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown("#### Paste a tweet")
-    tweet_text = st.text_area(
-        "Tweet text", height=100, label_visibility="collapsed",
-        placeholder="e.g. Uhuru Kenyatta has done a great job for the country",
-    )
-    analyze_clicked = st.button("🔍 Analyze tweet", type="primary")
-    st.markdown('</div>', unsafe_allow_html=True)
+    with st.container(border=True):
+        st.markdown("#### Paste a tweet")
+        tweet_text = st.text_area(
+            "Tweet text", height=100, label_visibility="collapsed",
+            placeholder="e.g. Uhuru Kenyatta has done a great job for the country",
+        )
+        analyze_clicked = st.button("🔍 Analyze tweet", type="primary")
 
     if analyze_clicked:
         if not tweet_text.strip():
@@ -357,16 +354,17 @@ with tab_single:
             analyzer = get_analyzer()
             backend_slot.info(f"🧠 Backend: **{analyzer.backend}**")
 
-            cleaned = clean_text(tweet_text)
-            tokens = tokenize_and_remove_stopwords(cleaned)
-            cleaned_for_model = " ".join(tokens)
+            model_text = normalize_for_model(tweet_text)
+            tokens = tokenize_and_remove_stopwords(clean_text(tweet_text))
 
-            result = analyzer.classify([cleaned_for_model])[0]
+            result = analyzer.classify([model_text])[0]
             label, score = result["label"], result["score"]
 
-            st.markdown('<div class="card">', unsafe_allow_html=True)
-            st.markdown(f"### {sentiment_badge(label)}  &nbsp; score: `{score:+.3f}`", unsafe_allow_html=True)
-            with st.expander("See cleaned text / tokens used for classification"):
-                st.write("**Cleaned text:**", cleaned)
-                st.write("**Tokens:**", tokens)
-            st.markdown('</div>', unsafe_allow_html=True)
+            with st.container(border=True):
+                st.markdown(
+                    f"### {sentiment_badge(label)}  &nbsp; {describe_score(score, analyzer.backend)}",
+                    unsafe_allow_html=True,
+                )
+                with st.expander("See the text used for classification"):
+                    st.write("**Text sent to the model:**", model_text)
+                    st.write("**Keywords (stopwords removed, not used for the verdict):**", tokens)
